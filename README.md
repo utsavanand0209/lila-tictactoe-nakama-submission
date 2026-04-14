@@ -126,53 +126,54 @@ Open http://localhost:5173
 
 ---
 
-## Deployment (DigitalOcean / AWS / GCP)
+## Deployment Documentation
 
-### Option A: DigitalOcean Droplet (recommended for simplicity)
+As per the assignment requirements, the project is structured to be deployed publicly.
 
-```bash
-# 1. Create $24/mo Droplet (4GB RAM, 2 vCPU) with Docker pre-installed
+### Frontend Deployment (GitHub Pages)
+The frontend React application is fully automated and deployed using **GitHub Actions**.
 
-# 2. SSH in and clone repo
-ssh root@YOUR_DROPLET_IP
-git clone https://github.com/yourname/lila-tictactoe.git
-cd lila-tictactoe
+1. The repository contains a `.github/workflows/deploy.yml` workflow.
+2. On every push to `main` or `master`, GitHub Actions automatically:
+   - Sets up a Node.js 18 environment.
+   - Builds the Vite React app (`npm run build`).
+   - Deploys the static assets to GitHub Pages.
+3. **Environment Variables Configuration:**
+   To connect the frontend to your hosted Nakama backend, go to your GitHub Repository Settings → **Environments** → `github-pages`. Add the following variables:
+   - `NAKAMA_HOST` = `YOUR_SERVER_IP`
+   - `NAKAMA_PORT` = `7350`
+   - `NAKAMA_SERVER_KEY` = `defaultkey`
+   - `NAKAMA_USE_SSL` = `false`
 
-# 3. Set production secrets
-cat > .env <<EOF
-POSTGRES_PASSWORD=your_strong_password_here
-CONSOLE_PASSWORD=your_console_password_here
-EOF
+### Backend Deployment (Nakama Server via Google Cloud Platform / DigitalOcean)
+Nakama requires a persistent environment (Docker) and a PostgreSQL database. It cannot be hosted on static providers like Vercel/GitHub Pages.
 
-# 4. Build backend
-cd nakama-backend && npm ci && npm run build
-cp build/main.js ../nakama-data/modules/main.js
-cd ..
+**Using GCP (Free Tier):**
+1. Create an `e2-micro` VM instance in Google Cloud Platform (eligible for the Always Free tier in US regions). Use an `Ubuntu 22.04 LTS` boot disk.
+2. Ensure the VM's Firewall allows HTTP/HTTPS traffic.
+3. SSH into the VM and install Docker:
+   ```bash
+   sudo apt update
+   sudo apt install docker.io docker-compose -y
+   ```
+4. Clone the repository and launch the backend stack:
+   ```bash
+   git clone https://github.com/utsavanand0209/lila-tictactoe-nakama-submission.git
+   cd lila-tictactoe-nakama-submission/lila-tictactoe
+   sudo docker-compose up -d
+   ```
+5. **Open Ports:** In your GCP VPC Firewall rules, expose TCP ports `7350` (Client API) and `7351` (Nakama Console).
+6. Copy the external IP of the GCP instance and insert it into your GitHub Pages environment variables (see above).
 
-# 5. Launch
-docker-compose up -d
-
-# 6. Configure firewall
-ufw allow 7349/tcp   # gRPC
-ufw allow 7350/tcp   # HTTP/WS
-ufw allow 7351/tcp   # Console
-```
-
-### Option B: AWS ECS (production scale)
-
-Use the docker-compose as a reference for ECS task definitions:
-- `postgres` → RDS PostgreSQL (managed, Multi-AZ)
-- `nakama` → ECS Fargate task, min 2 replicas behind ALB
-- Frontend → S3 + CloudFront
-
-### Frontend Deployment (Vercel / Netlify)
-
-```bash
-cd frontend
-npm run build
-# Deploy dist/ to Vercel/Netlify
-# Set env vars: VITE_NAKAMA_HOST, VITE_NAKAMA_PORT, VITE_NAKAMA_SERVER_KEY
-```
+**Using DigitalOcean:**
+1. Create a basic $6/mo Droplet with Docker pre-installed from the DigitalOcean Marketplace.
+2. SSH into the Droplet, clone the repository, and run `docker-compose up -d` in the `lila-tictactoe` directory.
+3. Allow the ports via UFW:
+   ```bash
+   ufw allow 7349/tcp
+   ufw allow 7350/tcp
+   ufw allow 7351/tcp
+   ```
 
 ---
 
