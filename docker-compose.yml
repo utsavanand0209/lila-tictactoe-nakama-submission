@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:14-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: nakama
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  nakama:
+    image: heroiclabs/nakama:3.20.0
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NAKAMA_LOG_LEVEL: info
+      NAKAMA_DATABASE_ADDRESS: postgres://postgres:${POSTGRES_PASSWORD:-localdev}@postgres:5432/nakama
+      NAKAMA_RUNTIME_PATH: /nakama/data/modules
+      NAKAMA_RUNTIME_JS_ENTRYPOINT: main.js
+      NAKAMA_SOCKET_MAX_MESSAGE_SIZE_BYTES: 4096
+      NAKAMA_RUNTIME_JS_MIN_POOL_SIZE: 4
+      NAKAMA_RUNTIME_JS_MAX_POOL_SIZE: 16
+      NAKAMA_CONSOLE_USERNAME: admin
+      NAKAMA_CONSOLE_PASSWORD: ${CONSOLE_PASSWORD:-admin123}
+    volumes:
+      - ./nakama-data:/nakama/data
+    ports:
+      - "7349:7349"   # gRPC API
+      - "7350:7350"   # HTTP API / WebSocket
+      - "7351:7351"   # Console
+    command: >
+      --name nakama1
+      --database.address postgres://postgres:${POSTGRES_PASSWORD:-localdev}@postgres:5432/nakama
+      --runtime.path /nakama/data/modules
+      --runtime.js_entrypoint main.js
+
+volumes:
+  postgres_data:

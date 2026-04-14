@@ -1,0 +1,12 @@
+{
+  "name": "lila-tictactoe-nakama",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "npx tsc && cp build/main.js ../nakama-data/modules/main.lua 2>/dev/null || true",
+    "dev": "npx tsc --watch"
+  },
+  "devDependencies": {
+    "@heroiclabs/nakama-runtime": "^3.15.0",
+    "typescript": "^5.0.0"
+  }
+}
