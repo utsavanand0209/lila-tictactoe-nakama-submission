@@ -2,6 +2,13 @@
 
 Server-authoritative multiplayer Tic-Tac-Toe built on Nakama. Full feature set including matchmaking, leaderboards, timed mode, and concurrent game support.
 
+## Submission Links (Fill Before Final Submission)
+
+- **Source Repository:** `https://github.com/utsavanand0209/lila-tictactoe-nakama-submission`
+- **Live Frontend URL (public):** `https://utsavanand0209.github.io/lila-tictactoe-nakama-submission/`
+- **Nakama API Endpoint (public):** `https://<your-nakama-domain-or-ip>:7350`
+- **Nakama Console URL (optional):** `https://<your-nakama-domain-or-ip>:7351`
+
 ---
 
 ## Architecture
@@ -36,7 +43,9 @@ Server-authoritative multiplayer Tic-Tac-Toe built on Nakama. Full feature set i
 | 2 | Server→Client | `waiting` for opponent |
 | 3 | Server→Client | `move_made` state update |
 | 5 | Server→Client | `game_over` |
+| 6 | Server→Client | `waiting_for_rematch` |
 | 10 | Client→Server | Player move |
+| 20 | Client→Server | Rematch request |
 | 99 | Server→Client | Error / shutdown |
 
 **Match Label System:** Matches expose `{mode, open}` in their label. Matchmaking RPC queries open matches by label before creating new ones — ensures players are paired automatically with zero polling.
@@ -56,21 +65,20 @@ Server-authoritative multiplayer Tic-Tac-Toe built on Nakama. Full feature set i
 ## Project Structure
 
 ```
-lila-tictactoe/
-├── docker-compose.yml           # Local + prod stack
+.
+├── .github/workflows/deploy.yml # GitHub Pages deployment workflow
+├── docker-compose.yml            # Local + prod stack
 ├── nakama-backend/
-│   ├── src/main.ts              # Full server module
-│   ├── tsconfig.json
+│   ├── src/main.ts               # Nakama authoritative module
+│   ├── build/main.js             # Compiled runtime JS
 │   └── package.json
 ├── nakama-data/
-│   └── modules/                 # Compiled JS goes here
-├── frontend/                    # React app
+│   └── modules/main.js           # Runtime module mounted into Nakama container
+├── frontend/                     # React app
 │   ├── src/
-│   │   ├── NakamaClient.ts      # WebSocket + RPC wrapper
-│   │   ├── GameBoard.tsx
-│   │   ├── Matchmaking.tsx
-│   │   ├── Leaderboard.tsx
+│   │   ├── NakamaClient.ts       # WebSocket + RPC wrapper
 │   │   └── App.tsx
+│   ├── index.html
 │   └── package.json
 └── README.md
 ```
@@ -89,8 +97,7 @@ lila-tictactoe/
 cd nakama-backend
 npm install
 npm run build
-# Output: build/main.js → copy to nakama-data/modules/main.js
-cp build/main.js ../nakama-data/modules/main.js
+# Build script already copies build/main.js -> ../nakama-data/modules/main.js
 ```
 
 ### 2. Start the stack
@@ -126,54 +133,63 @@ Open http://localhost:5173
 
 ---
 
-## Deployment Documentation
+## Deployment (DigitalOcean / AWS / GCP)
 
-As per the assignment requirements, the project is structured to be deployed publicly.
+### Option A: DigitalOcean Droplet (recommended for simplicity)
 
-### Frontend Deployment (GitHub Pages)
-The frontend React application is fully automated and deployed using **GitHub Actions**.
+```bash
+# 1. Create $24/mo Droplet (4GB RAM, 2 vCPU) with Docker pre-installed
 
-1. The repository contains a `.github/workflows/deploy.yml` workflow.
-2. On every push to `main` or `master`, GitHub Actions automatically:
-   - Sets up a Node.js 18 environment.
-   - Builds the Vite React app (`npm run build`).
-   - Deploys the static assets to GitHub Pages.
-3. **Environment Variables Configuration:**
-   To connect the frontend to your hosted Nakama backend, go to your GitHub Repository Settings → **Environments** → `github-pages`. Add the following variables:
-   - `NAKAMA_HOST` = `YOUR_SERVER_IP`
-   - `NAKAMA_PORT` = `7350`
-   - `NAKAMA_SERVER_KEY` = `defaultkey`
-   - `NAKAMA_USE_SSL` = `false`
+# 2. SSH in and clone repo
+ssh root@YOUR_DROPLET_IP
+git clone https://github.com/yourname/lila-tictactoe.git
+cd lila-tictactoe
 
-### Backend Deployment (Nakama Server via Google Cloud Platform / DigitalOcean)
-Nakama requires a persistent environment (Docker) and a PostgreSQL database. It cannot be hosted on static providers like Vercel/GitHub Pages.
+# 3. Set production secrets
+cat > .env <<EOF
+POSTGRES_PASSWORD=your_strong_password_here
+CONSOLE_PASSWORD=your_console_password_here
+EOF
 
-**Using GCP (Free Tier):**
-1. Create an `e2-micro` VM instance in Google Cloud Platform (eligible for the Always Free tier in US regions). Use an `Ubuntu 22.04 LTS` boot disk.
-2. Ensure the VM's Firewall allows HTTP/HTTPS traffic.
-3. SSH into the VM and install Docker:
-   ```bash
-   sudo apt update
-   sudo apt install docker.io docker-compose -y
-   ```
-4. Clone the repository and launch the backend stack:
-   ```bash
-   git clone https://github.com/utsavanand0209/lila-tictactoe-nakama-submission.git
-   cd lila-tictactoe-nakama-submission/lila-tictactoe
-   sudo docker-compose up -d
-   ```
-5. **Open Ports:** In your GCP VPC Firewall rules, expose TCP ports `7350` (Client API) and `7351` (Nakama Console).
-6. Copy the external IP of the GCP instance and insert it into your GitHub Pages environment variables (see above).
+# 4. Build backend
+cd nakama-backend && npm ci && npm run build
+cp build/main.js ../nakama-data/modules/main.js
+cd ..
 
-**Using DigitalOcean:**
-1. Create a basic $6/mo Droplet with Docker pre-installed from the DigitalOcean Marketplace.
-2. SSH into the Droplet, clone the repository, and run `docker-compose up -d` in the `lila-tictactoe` directory.
-3. Allow the ports via UFW:
-   ```bash
-   ufw allow 7349/tcp
-   ufw allow 7350/tcp
-   ufw allow 7351/tcp
-   ```
+# 5. Launch
+docker-compose up -d
+
+# 6. Configure firewall
+ufw allow 7349/tcp   # gRPC
+ufw allow 7350/tcp   # HTTP/WS
+ufw allow 7351/tcp   # Console
+```
+
+### Option B: AWS ECS (production scale)
+
+Use the docker-compose as a reference for ECS task definitions:
+- `postgres` → RDS PostgreSQL (managed, Multi-AZ)
+- `nakama` → ECS Fargate task, min 2 replicas behind ALB
+- Frontend → S3 + CloudFront
+
+### Frontend Deployment (Vercel / Netlify)
+
+```bash
+cd frontend
+npm run build
+# Deploy dist/ to Vercel/Netlify
+# Set env vars: VITE_NAKAMA_HOST, VITE_NAKAMA_PORT, VITE_NAKAMA_SERVER_KEY, VITE_NAKAMA_USE_SSL=true
+```
+
+### Submission-Ready Deployment Checklist
+
+Before handing off this project, update this README with real values:
+
+- `Live Frontend URL` in **Submission Links**
+- `Nakama API Endpoint` in **Submission Links**
+- Repository URL in **Submission Links**
+- Confirm frontend env vars point to your public Nakama host
+- Confirm TLS/SSL is enabled in production (`VITE_NAKAMA_USE_SSL=true`)
 
 ---
 
@@ -218,6 +234,11 @@ Connect: `ws://HOST:7350/ws?token=SESSION_TOKEN&status=true`
 {"position": 4}
 ```
 
+**Request rematch (opCode 20):**
+```json
+{"rematch": true}
+```
+
 **Receive game state update (opCode 3):**
 ```json
 {
@@ -236,28 +257,35 @@ Connect: `ws://HOST:7350/ws?token=SESSION_TOKEN&status=true`
 }
 ```
 
+**Receive rematch waiting notification (opCode 6):**
+```json
+{
+  "type": "waiting_for_rematch",
+  "message": "Waiting for opponent to accept rematch...",
+  "requestedBy": "userId"
+}
+```
+
 ---
 
 ## Testing Multiplayer
 
 ### Quick test (2 browser tabs)
 
-1. Open the app in Tab 1 → enter username → click "Play Classic"
-2. Open app in Tab 2 (incognito) → different username → click "Play Classic"
+1. Open the app in Tab 1 → enter username → select `Classic` → click `Find Match`
+2. Open app in Tab 2 (incognito) → different username → select `Classic` → click `Find Match`
 3. Both players should be matched and game starts immediately
 
 ### Timed mode test
 
-1. Both players select "Play Timed"
+1. Both players select `Timed Mode` then click `Find Match`
 2. Do not make a move for 30 seconds
 3. Server should auto-forfeit the current player and end the game
 
-### Load test (optional)
+### Concurrency test (manual)
 
-```bash
-# Run 50 concurrent match simulations
-node scripts/loadtest.js --matches=50 --host=localhost --port=7350
-```
+Open multiple browser pairs (or multiple devices/incognito windows) and start games in parallel.  
+Each pair should stay isolated in separate matches without cross-updates.
 
 ---
 
