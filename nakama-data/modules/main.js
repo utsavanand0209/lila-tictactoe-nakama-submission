@@ -195,6 +195,7 @@ var matchInit = function (ctx, logger, nk, params) {
             gameState: null,
             mode: mode,
             ready: [], // userIds who joined
+            rematchRequests: {},
         },
         tickRate: 1, // 1 tick/sec for timer checks
         label: JSON.stringify(label),
@@ -211,29 +212,31 @@ var matchJoinAttempt = function (ctx, logger, nk, dispatcher, tick, state, prese
     return { state: state, accept: true };
 };
 var matchJoin = function (ctx, logger, nk, dispatcher, tick, state, presences) {
+    var matchState = state;
     for (var _i = 0, presences_1 = presences; _i < presences_1.length; _i++) {
         var p = presences_1[_i];
-        state.players[p.userId] = p;
-        state.usernames[p.userId] = p.username;
-        state.ready.push(p.userId);
+        matchState.players[p.userId] = p;
+        matchState.usernames[p.userId] = p.username;
+        matchState.ready.push(p.userId);
         logger.info("Player joined: %s (%s)", p.username, p.userId);
     }
-    var playerIds = Object.keys(state.players);
-    if (playerIds.length === 2 && !state.gameState) {
+    var playerIds = Object.keys(matchState.players);
+    if (playerIds.length === 2 && !matchState.gameState) {
         // Randomly assign X/O
         var shuffled = playerIds.sort(function () { return Math.random() - 0.5; });
         var pX = shuffled[0], pO = shuffled[1];
-        var timed = state.mode === "timed";
-        state.gameState = createInitialState(pX, pO, state.usernames[pX], state.usernames[pO], timed);
+        var timed = matchState.mode === "timed";
+        matchState.gameState = createInitialState(pX, pO, matchState.usernames[pX], matchState.usernames[pO], timed);
+        matchState.rematchRequests = {};
         // Update label to closed
-        var label = { mode: state.mode, open: false };
+        var label = { mode: matchState.mode, open: false };
         dispatcher.matchLabelUpdate(JSON.stringify(label));
         // Broadcast game start
         dispatcher.broadcastMessage(1, JSON.stringify({
             type: "game_start",
-            gameState: state.gameState,
+            gameState: matchState.gameState,
         }), null, null, true);
-        logger.info("Game started: %s (X) vs %s (O)", state.usernames[pX], state.usernames[pO]);
+        logger.info("Game started: %s (X) vs %s (O)", matchState.usernames[pX], matchState.usernames[pO]);
     }
     else {
         // Notify waiting player
@@ -248,26 +251,29 @@ var matchJoin = function (ctx, logger, nk, dispatcher, tick, state, presences) {
     return { state: state };
 };
 var matchLeave = function (ctx, logger, nk, dispatcher, tick, state, presences) {
+    var matchState = state;
     for (var _i = 0, presences_3 = presences; _i < presences_3.length; _i++) {
         var p = presences_3[_i];
-        delete state.players[p.userId];
+        delete matchState.players[p.userId];
+        delete matchState.rematchRequests[p.userId];
         logger.info("Player left: %s", p.username);
     }
-    if (state.gameState && state.gameState.status === "active") {
+    if (matchState.gameState && matchState.gameState.status === "active") {
         // Forfeit: remaining player wins
-        var remaining = Object.keys(state.players);
+        var remaining = Object.keys(matchState.players);
         if (remaining.length === 1) {
             var winnerId = remaining[0];
-            state.gameState.status = "finished";
-            state.gameState.winner = winnerId;
+            matchState.gameState.status = "finished";
+            matchState.gameState.winner = winnerId;
+            matchState.rematchRequests = {};
             var loserId = presences[0].userId;
-            var duration = Date.now() - state.gameState.startTime;
+            var duration = Date.now() - matchState.gameState.startTime;
             // Update stats
-            updateStats(nk, winnerId, state.usernames[winnerId], "win", duration);
-            updateStats(nk, loserId, state.usernames[loserId], "loss", duration);
+            updateStats(nk, winnerId, matchState.usernames[winnerId], "win", duration);
+            updateStats(nk, loserId, matchState.usernames[loserId], "loss", duration);
             dispatcher.broadcastMessage(5, JSON.stringify({
                 type: "game_over",
-                gameState: state.gameState,
+                gameState: matchState.gameState,
                 reason: "opponent_disconnected",
             }), null, null, true);
         }
@@ -275,22 +281,84 @@ var matchLeave = function (ctx, logger, nk, dispatcher, tick, state, presences) 
     return { state: state };
 };
 var matchLoop = function (ctx, logger, nk, dispatcher, tick, state, messages) {
+    var matchState = state;
     // No players left → terminate after short grace period
-    if (Object.keys(state.players).length === 0) {
+    if (Object.keys(matchState.players).length === 0) {
         return null;
     }
-    var gs = state.gameState;
-    // ── Process moves ─────────────────────────────────────────────────────────
+    // ── Process incoming match messages ───────────────────────────────────────
     for (var _i = 0, messages_1 = messages; _i < messages_1.length; _i++) {
         var msg = messages_1[_i];
-        if (msg.opCode !== 10)
-            continue; // only accept move opcode
-        if (!gs || gs.status !== "active") {
-            dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "No active game" }), [state.players[msg.sender.userId]], null, true);
+        if (msg.opCode === 20) {
+            var finishedGame = matchState.gameState;
+            var senderPresence_1 = matchState.players[msg.sender.userId];
+            if (!finishedGame || finishedGame.status !== "finished") {
+                if (senderPresence_1) {
+                    dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Rematch is only available after game over" }), [senderPresence_1], null, true);
+                }
+                continue;
+            }
+            if (!senderPresence_1) {
+                continue;
+            }
+            matchState.rematchRequests[msg.sender.userId] = true;
+            var xPresent = Boolean(matchState.players[finishedGame.playerX]);
+            var oPresent = Boolean(matchState.players[finishedGame.playerO]);
+            if (!xPresent || !oPresent) {
+                dispatcher.broadcastMessage(6, JSON.stringify({
+                    type: "waiting_for_rematch",
+                    message: "Waiting for opponent to reconnect for rematch...",
+                    requestedBy: msg.sender.userId,
+                }), [senderPresence_1], null, true);
+                continue;
+            }
+            var bothAccepted = Boolean(matchState.rematchRequests[finishedGame.playerX]) && Boolean(matchState.rematchRequests[finishedGame.playerO]);
+            if (bothAccepted) {
+                var rematch = createInitialState(finishedGame.playerX, finishedGame.playerO, finishedGame.playerXUsername, finishedGame.playerOUsername, finishedGame.timedMode);
+                // Alternate who starts each round for fairness.
+                rematch.currentTurn = finishedGame.currentTurn === finishedGame.playerX ? finishedGame.playerO : finishedGame.playerX;
+                if (rematch.timedMode) {
+                    rematch.timerExpiry = Date.now() + rematch.turnTimeLimit * 1000;
+                }
+                matchState.gameState = rematch;
+                matchState.rematchRequests = {};
+                dispatcher.broadcastMessage(1, JSON.stringify({
+                    type: "game_start",
+                    gameState: rematch,
+                }), null, null, true);
+            }
+            else {
+                var opponentId = msg.sender.userId === finishedGame.playerX ? finishedGame.playerO : finishedGame.playerX;
+                var opponentPresence = matchState.players[opponentId];
+                dispatcher.broadcastMessage(6, JSON.stringify({
+                    type: "waiting_for_rematch",
+                    message: "Waiting for opponent to accept rematch...",
+                    requestedBy: msg.sender.userId,
+                }), [senderPresence_1], null, true);
+                if (opponentPresence) {
+                    dispatcher.broadcastMessage(6, JSON.stringify({
+                        type: "waiting_for_rematch",
+                        message: "".concat(matchState.usernames[msg.sender.userId] || "Opponent", " requested a rematch. Press Play Again to accept."),
+                        requestedBy: msg.sender.userId,
+                    }), [opponentPresence], null, true);
+                }
+            }
             continue;
         }
-        if (msg.sender.userId !== gs.currentTurn) {
-            dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Not your turn" }), [state.players[msg.sender.userId]], null, true);
+        if (msg.opCode !== 10)
+            continue; // only accept move opcode
+        var gs_1 = matchState.gameState;
+        var senderPresence = matchState.players[msg.sender.userId];
+        if (!gs_1 || gs_1.status !== "active") {
+            if (senderPresence) {
+                dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "No active game" }), [senderPresence], null, true);
+            }
+            continue;
+        }
+        if (msg.sender.userId !== gs_1.currentTurn) {
+            if (senderPresence) {
+                dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Not your turn" }), [senderPresence], null, true);
+            }
             continue;
         }
         var move = void 0;
@@ -301,46 +369,50 @@ var matchLoop = function (ctx, logger, nk, dispatcher, tick, state, messages) {
             continue;
         }
         var pos = move.position;
-        if (pos < 0 || pos > 8 || gs.board[pos] !== null) {
-            dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Invalid move" }), [state.players[msg.sender.userId]], null, true);
+        if (pos < 0 || pos > 8 || gs_1.board[pos] !== null) {
+            if (senderPresence) {
+                dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Invalid move" }), [senderPresence], null, true);
+            }
             continue;
         }
         // Apply move
-        var symbol = gs.currentTurn === gs.playerX ? "X" : "O";
-        gs.board[pos] = symbol;
-        gs.moveCount += 1;
-        gs.lastMoveTime = Date.now();
-        var _b = checkWinner(gs.board), winner = _b.winner, line = _b.line;
+        var symbol = gs_1.currentTurn === gs_1.playerX ? "X" : "O";
+        gs_1.board[pos] = symbol;
+        gs_1.moveCount += 1;
+        gs_1.lastMoveTime = Date.now();
+        var _b = checkWinner(gs_1.board), winner = _b.winner, line = _b.line;
         if (winner) {
-            gs.status = "finished";
-            gs.winLine = line;
-            var duration = Date.now() - gs.startTime;
+            gs_1.status = "finished";
+            gs_1.winLine = line;
+            matchState.rematchRequests = {};
+            var duration = Date.now() - gs_1.startTime;
             if (winner === "draw") {
-                gs.winner = "draw";
-                updateStats(nk, gs.playerX, gs.playerXUsername, "draw", duration);
-                updateStats(nk, gs.playerO, gs.playerOUsername, "draw", duration);
+                gs_1.winner = "draw";
+                updateStats(nk, gs_1.playerX, gs_1.playerXUsername, "draw", duration);
+                updateStats(nk, gs_1.playerO, gs_1.playerOUsername, "draw", duration);
             }
             else {
-                var winnerId = symbol === "X" ? gs.playerX : gs.playerO;
-                var loserId = symbol === "X" ? gs.playerO : gs.playerX;
-                var winnerName = symbol === "X" ? gs.playerXUsername : gs.playerOUsername;
-                var loserName = symbol === "X" ? gs.playerOUsername : gs.playerXUsername;
-                gs.winner = winnerId;
+                var winnerId = symbol === "X" ? gs_1.playerX : gs_1.playerO;
+                var loserId = symbol === "X" ? gs_1.playerO : gs_1.playerX;
+                var winnerName = symbol === "X" ? gs_1.playerXUsername : gs_1.playerOUsername;
+                var loserName = symbol === "X" ? gs_1.playerOUsername : gs_1.playerXUsername;
+                gs_1.winner = winnerId;
                 updateStats(nk, winnerId, winnerName, "win", duration);
                 updateStats(nk, loserId, loserName, "loss", duration);
             }
-            dispatcher.broadcastMessage(5, JSON.stringify({ type: "game_over", gameState: gs }), null, null, true);
+            dispatcher.broadcastMessage(5, JSON.stringify({ type: "game_over", gameState: gs_1 }), null, null, true);
         }
         else {
             // Switch turn
-            gs.currentTurn = gs.currentTurn === gs.playerX ? gs.playerO : gs.playerX;
-            if (gs.timedMode) {
-                gs.timerExpiry = Date.now() + gs.turnTimeLimit * 1000;
+            gs_1.currentTurn = gs_1.currentTurn === gs_1.playerX ? gs_1.playerO : gs_1.playerX;
+            if (gs_1.timedMode) {
+                gs_1.timerExpiry = Date.now() + gs_1.turnTimeLimit * 1000;
             }
-            dispatcher.broadcastMessage(3, JSON.stringify({ type: "move_made", gameState: gs }), null, null, true);
+            dispatcher.broadcastMessage(3, JSON.stringify({ type: "move_made", gameState: gs_1 }), null, null, true);
         }
     }
     // ── Timer check (runs every tick = 1s) ───────────────────────────────────
+    var gs = matchState.gameState;
     if (gs && gs.status === "active" && gs.timedMode && gs.timerExpiry) {
         if (Date.now() >= gs.timerExpiry) {
             // Current player forfeits turn → opponent wins
@@ -351,6 +423,7 @@ var matchLoop = function (ctx, logger, nk, dispatcher, tick, state, messages) {
             gs.status = "finished";
             gs.winner = winnerUserId;
             gs.winLine = null;
+            matchState.rematchRequests = {};
             var duration = Date.now() - gs.startTime;
             updateStats(nk, winnerUserId, winnerName, "win", duration);
             updateStats(nk, timeoutUserId, loserName, "loss", duration);

@@ -6,7 +6,7 @@
     "noImplicitAny": true,
     "outDir": "./build",
     "rootDir": "./src",
-    "typeRoots": ["./node_modules/@heroiclabs/nakama-runtime"]
+    "skipLibCheck": true
   },
   "include": ["src/**/*"]
 }

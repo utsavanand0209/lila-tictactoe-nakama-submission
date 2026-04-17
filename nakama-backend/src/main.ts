@@ -45,6 +45,15 @@ interface LeaderboardRecord {
   totalTimePlayed: number;
 }
 
+interface TicTacToeMatchState {
+  players: Record<string, Presence>;
+  usernames: Record<string, string>;
+  gameState: GameState | null;
+  mode: "classic" | "timed";
+  ready: string[];
+  rematchRequests: Record<string, boolean>;
+}
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const WIN_LINES = [
@@ -173,18 +182,25 @@ function rpcGetLeaderboard(ctx: Context, logger: Logger, nk: Nakama, payload: st
     const params = JSON.parse(payload || "{}");
     const limit = params.limit || 20;
     const records = nk.leaderboardRecordsList(LEADERBOARD_ID, [], limit, null, 0);
-    const result = records.records.map(r => ({
-      rank: r.rank,
-      userId: r.ownerId,
-      username: r.username,
-      score: r.score,
-      wins: r.metadata?.wins || 0,
-      losses: r.metadata?.losses || 0,
-      draws: r.metadata?.draws || 0,
-      winStreak: r.metadata?.streak || 0,
-    }));
+    const result = records.records.map(r => {
+      const metadata = (r.metadata || {}) as Record<string, number>;
+      return {
+        rank: r.rank,
+        userId: r.ownerId,
+        username: r.username,
+        score: r.score,
+        wins: metadata.wins || 0,
+        losses: metadata.losses || 0,
+        draws: metadata.draws || 0,
+        winStreak: metadata.streak || 0,
+      };
+    });
     return JSON.stringify({ leaderboard: result });
   } catch (e) {
+    const err = String(e);
+    if (err.includes("leaderboard not found")) {
+      return JSON.stringify({ leaderboard: [] });
+    }
     logger.error("rpcGetLeaderboard error: %v", e);
     throw e;
   }
@@ -208,16 +224,33 @@ function rpcFindMatch(ctx: Context, logger: Logger, nk: Nakama, payload: string)
   const params = JSON.parse(payload || "{}");
   const mode: "classic" | "timed" = params.mode === "timed" ? "timed" : "classic";
 
-  // Search for open matches of the same mode
-  const matches = nk.matchList(10, true, null, 1, 1, `{"mode":"${mode}","open":true}`);
-  if (matches.length > 0) {
-    // Join existing match
-    return JSON.stringify({ matchId: matches[0].matchId });
+  const findOpenMatches = () => {
+    const matches = nk.matchList(50, true, null, 0, 1, "");
+    const openMatchIds: string[] = [];
+
+    for (const match of matches) {
+      try {
+        const label = JSON.parse(match.label || "{}") as MatchLabel;
+        if (label.mode === mode && label.open === true) {
+          openMatchIds.push(match.matchId);
+        }
+      } catch {
+        // Skip malformed labels.
+      }
+    }
+
+    return openMatchIds.sort();
+  };
+
+  const available = findOpenMatches();
+  if (available.length > 0) {
+    return JSON.stringify({ matchId: available[0] });
   }
 
-  // Create new match
-  const matchId = nk.matchCreate("tictactoe", { mode });
-  return JSON.stringify({ matchId });
+  // Create a new open match, then reconcile again to avoid duplicate races.
+  const createdMatchId = nk.matchCreate("tictactoe", { mode });
+  const postCreate = findOpenMatches();
+  return JSON.stringify({ matchId: postCreate[0] || createdMatchId });
 }
 
 // ─── Match Handler ───────────────────────────────────────────────────────────
@@ -232,7 +265,8 @@ const matchInit: nkruntime.MatchInitFunction = function(ctx, logger, nk, params)
       gameState: null as GameState | null,
       mode,
       ready: [],           // userIds who joined
-    },
+      rematchRequests: {},
+    } as TicTacToeMatchState,
     tickRate: 1,           // 1 tick/sec for timer checks
     label: JSON.stringify(label),
   };
@@ -250,32 +284,35 @@ const matchJoinAttempt: nkruntime.MatchJoinAttemptFunction = function(ctx, logge
 };
 
 const matchJoin: nkruntime.MatchJoinFunction = function(ctx, logger, nk, dispatcher, tick, state, presences): nkruntime.MatchState {
+  const matchState = state as TicTacToeMatchState;
+
   for (const p of presences) {
-    state.players[p.userId] = p;
-    state.usernames[p.userId] = p.username;
-    state.ready.push(p.userId);
+    matchState.players[p.userId] = p;
+    matchState.usernames[p.userId] = p.username;
+    matchState.ready.push(p.userId);
     logger.info("Player joined: %s (%s)", p.username, p.userId);
   }
 
-  const playerIds = Object.keys(state.players);
-  if (playerIds.length === 2 && !state.gameState) {
+  const playerIds = Object.keys(matchState.players);
+  if (playerIds.length === 2 && !matchState.gameState) {
     // Randomly assign X/O
     const shuffled = playerIds.sort(() => Math.random() - 0.5);
     const [pX, pO] = shuffled;
-    const timed = state.mode === "timed";
-    state.gameState = createInitialState(pX, pO, state.usernames[pX], state.usernames[pO], timed);
+    const timed = matchState.mode === "timed";
+    matchState.gameState = createInitialState(pX, pO, matchState.usernames[pX], matchState.usernames[pO], timed);
+    matchState.rematchRequests = {};
 
     // Update label to closed
-    const label: MatchLabel = { mode: state.mode, open: false };
+    const label: MatchLabel = { mode: matchState.mode, open: false };
     dispatcher.matchLabelUpdate(JSON.stringify(label));
 
     // Broadcast game start
     dispatcher.broadcastMessage(1, JSON.stringify({
       type: "game_start",
-      gameState: state.gameState,
+      gameState: matchState.gameState,
     }), null, null, true);
 
-    logger.info("Game started: %s (X) vs %s (O)", state.usernames[pX], state.usernames[pO]);
+    logger.info("Game started: %s (X) vs %s (O)", matchState.usernames[pX], matchState.usernames[pO]);
   } else {
     // Notify waiting player
     for (const p of presences) {
@@ -290,29 +327,33 @@ const matchJoin: nkruntime.MatchJoinFunction = function(ctx, logger, nk, dispatc
 };
 
 const matchLeave: nkruntime.MatchLeaveFunction = function(ctx, logger, nk, dispatcher, tick, state, presences): nkruntime.MatchState {
+  const matchState = state as TicTacToeMatchState;
+
   for (const p of presences) {
-    delete state.players[p.userId];
+    delete matchState.players[p.userId];
+    delete matchState.rematchRequests[p.userId];
     logger.info("Player left: %s", p.username);
   }
 
-  if (state.gameState && state.gameState.status === "active") {
+  if (matchState.gameState && matchState.gameState.status === "active") {
     // Forfeit: remaining player wins
-    const remaining = Object.keys(state.players);
+    const remaining = Object.keys(matchState.players);
     if (remaining.length === 1) {
       const winnerId = remaining[0];
-      state.gameState.status = "finished";
-      state.gameState.winner = winnerId;
+      matchState.gameState.status = "finished";
+      matchState.gameState.winner = winnerId;
+      matchState.rematchRequests = {};
 
       const loserId = presences[0].userId;
-      const duration = Date.now() - state.gameState.startTime;
+      const duration = Date.now() - matchState.gameState.startTime;
 
       // Update stats
-      updateStats(nk, winnerId, state.usernames[winnerId], "win", duration);
-      updateStats(nk, loserId, state.usernames[loserId], "loss", duration);
+      updateStats(nk, winnerId, matchState.usernames[winnerId], "win", duration);
+      updateStats(nk, loserId, matchState.usernames[loserId], "loss", duration);
 
       dispatcher.broadcastMessage(5, JSON.stringify({
         type: "game_over",
-        gameState: state.gameState,
+        gameState: matchState.gameState,
         reason: "opponent_disconnected",
       }), null, null, true);
     }
@@ -322,24 +363,99 @@ const matchLeave: nkruntime.MatchLeaveFunction = function(ctx, logger, nk, dispa
 };
 
 const matchLoop: nkruntime.MatchLoopFunction = function(ctx, logger, nk, dispatcher, tick, state, messages): nkruntime.MatchState | null {
+  const matchState = state as TicTacToeMatchState;
+
   // No players left → terminate after short grace period
-  if (Object.keys(state.players).length === 0) {
+  if (Object.keys(matchState.players).length === 0) {
     return null;
   }
 
-  const gs: GameState = state.gameState;
-
-  // ── Process moves ─────────────────────────────────────────────────────────
+  // ── Process incoming match messages ───────────────────────────────────────
   for (const msg of messages) {
+    if (msg.opCode === 20) {
+      const finishedGame = matchState.gameState;
+      const senderPresence = matchState.players[msg.sender.userId];
+      if (!finishedGame || finishedGame.status !== "finished") {
+        if (senderPresence) {
+          dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Rematch is only available after game over" }), [senderPresence], null, true);
+        }
+        continue;
+      }
+
+      if (!senderPresence) {
+        continue;
+      }
+
+      matchState.rematchRequests[msg.sender.userId] = true;
+
+      const xPresent = Boolean(matchState.players[finishedGame.playerX]);
+      const oPresent = Boolean(matchState.players[finishedGame.playerO]);
+      if (!xPresent || !oPresent) {
+        dispatcher.broadcastMessage(6, JSON.stringify({
+          type: "waiting_for_rematch",
+          message: "Waiting for opponent to reconnect for rematch...",
+          requestedBy: msg.sender.userId,
+        }), [senderPresence], null, true);
+        continue;
+      }
+
+      const bothAccepted = Boolean(matchState.rematchRequests[finishedGame.playerX]) && Boolean(matchState.rematchRequests[finishedGame.playerO]);
+      if (bothAccepted) {
+        const rematch = createInitialState(
+          finishedGame.playerX,
+          finishedGame.playerO,
+          finishedGame.playerXUsername,
+          finishedGame.playerOUsername,
+          finishedGame.timedMode,
+        );
+
+        // Alternate who starts each round for fairness.
+        rematch.currentTurn = finishedGame.currentTurn === finishedGame.playerX ? finishedGame.playerO : finishedGame.playerX;
+        if (rematch.timedMode) {
+          rematch.timerExpiry = Date.now() + rematch.turnTimeLimit * 1000;
+        }
+
+        matchState.gameState = rematch;
+        matchState.rematchRequests = {};
+
+        dispatcher.broadcastMessage(1, JSON.stringify({
+          type: "game_start",
+          gameState: rematch,
+        }), null, null, true);
+      } else {
+        const opponentId = msg.sender.userId === finishedGame.playerX ? finishedGame.playerO : finishedGame.playerX;
+        const opponentPresence = matchState.players[opponentId];
+        dispatcher.broadcastMessage(6, JSON.stringify({
+          type: "waiting_for_rematch",
+          message: "Waiting for opponent to accept rematch...",
+          requestedBy: msg.sender.userId,
+        }), [senderPresence], null, true);
+        if (opponentPresence) {
+          dispatcher.broadcastMessage(6, JSON.stringify({
+            type: "waiting_for_rematch",
+            message: `${matchState.usernames[msg.sender.userId] || "Opponent"} requested a rematch. Press Play Again to accept.`,
+            requestedBy: msg.sender.userId,
+          }), [opponentPresence], null, true);
+        }
+      }
+      continue;
+    }
+
     if (msg.opCode !== 10) continue; // only accept move opcode
 
+    const gs = matchState.gameState;
+    const senderPresence = matchState.players[msg.sender.userId];
     if (!gs || gs.status !== "active") {
-      dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "No active game" }), [state.players[msg.sender.userId]], null, true);
+      if (senderPresence) {
+        dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "No active game" }), [senderPresence], null, true);
+      }
       continue;
     }
 
     if (msg.sender.userId !== gs.currentTurn) {
-      dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Not your turn" }), [state.players[msg.sender.userId]], null, true);
+      if (senderPresence) {
+        dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Not your turn" }), [senderPresence], null, true);
+      }
       continue;
     }
 
@@ -352,7 +468,9 @@ const matchLoop: nkruntime.MatchLoopFunction = function(ctx, logger, nk, dispatc
 
     const pos = move.position;
     if (pos < 0 || pos > 8 || gs.board[pos] !== null) {
-      dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Invalid move" }), [state.players[msg.sender.userId]], null, true);
+      if (senderPresence) {
+        dispatcher.broadcastMessage(99, JSON.stringify({ type: "error", message: "Invalid move" }), [senderPresence], null, true);
+      }
       continue;
     }
 
@@ -366,6 +484,7 @@ const matchLoop: nkruntime.MatchLoopFunction = function(ctx, logger, nk, dispatc
     if (winner) {
       gs.status = "finished";
       gs.winLine = line;
+      matchState.rematchRequests = {};
 
       const duration = Date.now() - gs.startTime;
 
@@ -396,6 +515,7 @@ const matchLoop: nkruntime.MatchLoopFunction = function(ctx, logger, nk, dispatc
   }
 
   // ── Timer check (runs every tick = 1s) ───────────────────────────────────
+  const gs = matchState.gameState;
   if (gs && gs.status === "active" && gs.timedMode && gs.timerExpiry) {
     if (Date.now() >= gs.timerExpiry) {
       // Current player forfeits turn → opponent wins
@@ -407,6 +527,7 @@ const matchLoop: nkruntime.MatchLoopFunction = function(ctx, logger, nk, dispatc
       gs.status = "finished";
       gs.winner = winnerUserId;
       gs.winLine = null;
+      matchState.rematchRequests = {};
 
       const duration = Date.now() - gs.startTime;
       updateStats(nk, winnerUserId, winnerName, "win", duration);
@@ -440,10 +561,15 @@ function InitModule(ctx: Context, logger: Logger, nk: Nakama, initializer: Initi
 
   // Create leaderboard (idempotent)
   try {
-    nk.leaderboardCreate(LEADERBOARD_ID, false, "desc", "set", "alltime", {});
+    nk.leaderboardCreate(LEADERBOARD_ID, false, "desc", "set", "", {});
     logger.info("Leaderboard created: %s", LEADERBOARD_ID);
-  } catch {
-    logger.debug("Leaderboard already exists");
+  } catch (e) {
+    const err = String(e);
+    if (err.includes("already exists")) {
+      logger.debug("Leaderboard already exists");
+    } else {
+      logger.warn("Leaderboard creation failed: %v", e);
+    }
   }
 
   // Register RPCs

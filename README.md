@@ -5,9 +5,9 @@ Server-authoritative multiplayer Tic-Tac-Toe built on Nakama. Full feature set i
 ## Submission Links (Fill Before Final Submission)
 
 - **Source Repository:** `https://github.com/utsavanand0209/lila-tictactoe-nakama-submission`
-- **Live Frontend URL (public):** `https://utsavanand0209.github.io/lila-tictactoe-nakama-submission/`
-- **Nakama API Endpoint (public):** `https://<your-nakama-domain-or-ip>:7350`
-- **Nakama Console URL (optional):** `https://<your-nakama-domain-or-ip>:7351`
+- **Live Game URL (Frontend):** `http://57.159.26.111`
+- **Nakama API Endpoint:** `http://57.159.26.111:7350`
+- **Nakama Console URL:** `http://57.159.26.111:7351`
 
 ---
 
